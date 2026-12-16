@@ -1,11 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
+import { diagnosticErrorName } from "./error-diagnostics.js";
 
 export function safeTaskAttachmentErrorType(error, fallback = "Error") {
-  const name = error?.name;
-  return typeof name === "string" && /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(name)
-    ? name
-    : fallback;
+  return diagnosticErrorName(error?.name) ?? fallback;
 }
 
 export function createTaskAttachmentPerformanceContext() {

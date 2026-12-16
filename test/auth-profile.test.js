@@ -7,6 +7,7 @@ import app from "../src/app.js";
 const userId = "507f1f77bcf86cd799439011";
 const jwtSecret = "test-jwt-secret-that-is-long-enough-123";
 const originalFindByIdAndUpdate = User.findByIdAndUpdate;
+const originalExists = User.exists;
 let server;
 let baseUrl;
 let savedUpdate;
@@ -29,6 +30,7 @@ async function request(body, { authenticated = true } = {}) {
 }
 
 before(async () => {
+  User.exists = async ({ _id }) => _id === userId ? { _id } : null;
   process.env.JWT_SECRET = jwtSecret;
   server = app.listen(0, "127.0.0.1");
   await new Promise((resolve, reject) => {
@@ -39,6 +41,7 @@ before(async () => {
 });
 
 after(async () => {
+  User.exists = originalExists;
   User.findByIdAndUpdate = originalFindByIdAndUpdate;
   await new Promise((resolve, reject) => {
     server.close((error) => (error ? reject(error) : resolve()));

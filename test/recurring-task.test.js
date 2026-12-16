@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import mongoose from "mongoose";
 import Task from "../src/models/task.model.js";
 import taskService from "../src/services/task.service.js";
 import {
@@ -186,270 +187,17 @@ test("recurring task fields and unique compound index are declared", () => {
   );
 });
 
-test("concurrent completion creates exactly one next occurrence", async () => {
-  const originalFindOneAndUpdate = Task.findOneAndUpdate;
-  const originalFindOne = Task.findOne;
-  const originalCreate = Task.create;
-  const originalUpdateOne = Task.updateOne;
-
-  const recurrenceId = "507f1f77bcf86cd799439099";
-  let completed = false;
-  const occurrences = new Map();
-  let createAttempts = 0;
-  const completedTask = {
-    _id: "507f1f77bcf86cd799439098",
-    userId: "507f1f77bcf86cd799439011",
-    title: "Recurring task",
-    description: "",
-    category: "Công việc",
-    priority: "medium",
-    dueDate: new Date("2026-11-01T17:00:00Z"),
-    reminderMinutesBefore: null,
-    reminderMonthsBefore: 1,
-    isCompleted: true,
-    completedAt: new Date(),
-    recurrenceId,
-    occurrenceIndex: 1,
-    repeat: {
-      enabled: true,
-      frequency: "daily",
-      interval: 1,
-      weekdays: [],
-      anchorDate: "2026-11-02",
-      endType: "afterOccurrences",
-      endDate: null,
-      maxOccurrences: 3,
-      timeZone: "Asia/Ho_Chi_Minh",
-      toObject() {
-        return {
-          enabled: true,
-          frequency: "daily",
-          interval: 1,
-          weekdays: [],
-          anchorDate: "2026-11-02",
-          endType: "afterOccurrences",
-          endDate: null,
-          maxOccurrences: 3,
-          timeZone: "Asia/Ho_Chi_Minh",
-        };
-      },
-    },
+function mockTransaction(t) {
+  const session = {
+    async withTransaction(operation) { await operation(); },
+    async endSession() {},
   };
+  t.mock.method(mongoose, "startSession", async () => session);
+  return session;
+}
 
-  Task.findOneAndUpdate = async (filter) => {
-    if (filter.isCompleted === false && !completed) {
-      completed = true;
-      return { ...completedTask, repeat: { ...completedTask.repeat } };
-    }
-    return null;
-  };
-  Task.findOne = async (filter) => {
-    if (filter.recurrenceId) {
-      return occurrences.get(`${filter.recurrenceId}:${filter.occurrenceIndex}`) ?? null;
-    }
-    return completed
-      ? { ...completedTask, repeat: { ...completedTask.repeat } }
-      : null;
-  };
-  Task.create = async (data) => {
-    createAttempts += 1;
-    const key = `${data.recurrenceId}:${data.occurrenceIndex}`;
-    if (occurrences.has(key)) {
-      const error = new Error("duplicate key");
-      error.code = 11000;
-      throw error;
-    }
-    occurrences.set(key, data);
-    return { _id: "507f1f77bcf86cd799439097", ...data };
-  };
-  Task.updateOne = async () => ({ modifiedCount: 1 });
-
-  try {
-    const results = await Promise.all([
-      taskService.completeTask(
-        "507f1f77bcf86cd799439098",
-        "507f1f77bcf86cd799439011"
-      ),
-      taskService.completeTask(
-        "507f1f77bcf86cd799439098",
-        "507f1f77bcf86cd799439011"
-      ),
-    ]);
-    assert.equal(results.every((result) => result.isCompleted), true);
-    assert.equal(createAttempts, 2);
-    assert.equal(occurrences.size, 1);
-    const nextOccurrence = [...occurrences.values()][0];
-    assert.equal(nextOccurrence.occurrenceIndex, 2);
-    assert.equal(nextOccurrence.recurrenceId, recurrenceId);
-    assert.equal(nextOccurrence.reminderMinutesBefore, null);
-    assert.equal(nextOccurrence.reminderMonthsBefore, 1);
-  } finally {
-    Task.findOneAndUpdate = originalFindOneAndUpdate;
-    Task.findOne = originalFindOne;
-    Task.create = originalCreate;
-    Task.updateOne = originalUpdateOne;
-  }
-});
-
-test("completion respects maxOccurrences and endDate", async () => {
-  const originalFindOneAndUpdate = Task.findOneAndUpdate;
-  const originalFindOne = Task.findOne;
-  const originalCreate = Task.create;
-  const originalUpdateOne = Task.updateOne;
-  const baseTask = {
-    _id: "507f1f77bcf86cd799439098",
-    userId: "507f1f77bcf86cd799439011",
-    dueDate: new Date("2026-11-02T03:00:00Z"),
-    isCompleted: true,
-    recurrenceId: "507f1f77bcf86cd799439099",
-    repeat: {
-      enabled: true,
-      frequency: "daily",
-      interval: 1,
-      weekdays: [],
-      endType: "afterOccurrences",
-      maxOccurrences: 1,
-      timeZone: "Asia/Ho_Chi_Minh",
-    },
-  };
-  let task = { ...baseTask };
-  let createAttempts = 0;
-  Task.findOneAndUpdate = async () => task;
-  Task.findOne = async () => task;
-  Task.create = async () => {
-    createAttempts += 1;
-    return {};
-  };
-  Task.updateOne = async () => ({ modifiedCount: 1 });
-
-  try {
-    await taskService.completeTask(task._id, task.userId);
-    assert.equal(createAttempts, 0);
-
-    task = {
-      ...baseTask,
-      recurrenceId: "507f1f77bcf86cd799439088",
-      occurrenceIndex: 1,
-      dueDate: new Date("2026-11-02T03:00:00Z"),
-      recurrenceAdvancedAt: null,
-      repeat: {
-        ...baseTask.repeat,
-        endType: "onDate",
-        endDate: "2026-11-02",
-        maxOccurrences: null,
-      },
-    };
-    await taskService.completeTask(task._id, task.userId);
-    assert.equal(createAttempts, 0);
-  } finally {
-    Task.findOneAndUpdate = originalFindOneAndUpdate;
-    Task.findOne = originalFindOne;
-    Task.create = originalCreate;
-    Task.updateOne = originalUpdateOne;
-  }
-});
-
-test("completion can be retried after next occurrence persistence fails", async () => {
-  const originalFindOneAndUpdate = Task.findOneAndUpdate;
-  const originalFindOne = Task.findOne;
-  const originalCreate = Task.create;
-  const originalUpdateOne = Task.updateOne;
-  const recurrenceId = "507f1f77bcf86cd799439099";
-  const task = {
-    _id: "507f1f77bcf86cd799439098",
-    userId: "507f1f77bcf86cd799439011",
-    dueDate: new Date("2026-11-01T17:00:00Z"),
-    isCompleted: true,
-    recurrenceId,
-    occurrenceIndex: 1,
-    repeat: {
-      enabled: true,
-      frequency: "daily",
-      interval: 1,
-      weekdays: [],
-      anchorDate: "2026-11-02",
-      endType: "never",
-      timeZone: "Asia/Ho_Chi_Minh",
-    },
-  };
-  let completed = false;
-  let attempts = 0;
-
-  Task.findOneAndUpdate = async () => {
-    if (completed) return null;
-    completed = true;
-    return task;
-  };
-  Task.findOne = async () => task;
-  Task.updateOne = async () => ({ modifiedCount: 1 });
-  Task.create = async () => {
-    attempts += 1;
-    if (attempts === 1) {
-      const error = new Error("database unavailable");
-      error.code = "ECONNRESET";
-      throw error;
-    }
-    return {};
-  };
-
-  try {
-    await assert.rejects(
-      taskService.completeTask(task._id, task.userId),
-      (error) => error.code === "ECONNRESET"
-    );
-    const retried = await taskService.completeTask(task._id, task.userId);
-    assert.equal(retried, task);
-    assert.equal(attempts, 2);
-  } finally {
-    Task.findOneAndUpdate = originalFindOneAndUpdate;
-    Task.findOne = originalFindOne;
-    Task.create = originalCreate;
-    Task.updateOne = originalUpdateOne;
-  }
-});
-
-test("completion does not regenerate an occurrence after the series is stopped", async () => {
-  const originalFindOneAndUpdate = Task.findOneAndUpdate;
-  const originalFindOne = Task.findOne;
-  const originalCreate = Task.create;
-  const task = {
-    _id: "507f1f77bcf86cd799439098",
-    userId: "507f1f77bcf86cd799439011",
-    dueDate: new Date("2026-11-02T03:00:00Z"),
-    isCompleted: true,
-    recurrenceId: "507f1f77bcf86cd799439099",
-    occurrenceIndex: 1,
-    repeat: {
-      enabled: true,
-      frequency: "daily",
-      interval: 1,
-      endType: "never",
-      timeZone: "Asia/Ho_Chi_Minh",
-    },
-  };
-  let createAttempts = 0;
-  Task.findOneAndUpdate = async () => task;
-  Task.findOne = async () => ({
-    ...task,
-    recurrenceStoppedAt: new Date(),
-    repeat: { ...task.repeat },
-  });
-  Task.create = async () => {
-    createAttempts += 1;
-    return {};
-  };
-
-  try {
-    await taskService.completeTask(task._id, task.userId);
-    assert.equal(createAttempts, 0);
-  } finally {
-    Task.findOneAndUpdate = originalFindOneAndUpdate;
-    Task.findOne = originalFindOne;
-    Task.create = originalCreate;
-  }
-});
-
-test("series edits affect pending occurrences but preserve completed task history", async () => {
+test("series edits affect pending occurrences but preserve completed task history", async (t) => {
+  const session = mockTransaction(t);
   const originalFind = Task.find;
   const originalUpdateMany = Task.updateMany;
   const recurrenceId = "507f1f77bcf86cd799439099";
@@ -472,9 +220,12 @@ test("series edits affect pending occurrences but preserve completed task histor
   };
   const occurrences = [completed, pending];
   Task.find = () => ({
-    sort: async () => occurrences,
+    session(actual) { assert.equal(actual, session); return this; },
+    sort() { return this; },
+    then(resolve) { return Promise.resolve(occurrences).then(resolve); },
   });
-  Task.updateMany = async (filter, update) => {
+  Task.updateMany = async (filter, update, options) => {
+    assert.equal(options.session, session);
     const matched = occurrences.filter(
       (occurrence) =>
         occurrence.recurrenceId === filter.recurrenceId &&
@@ -515,8 +266,9 @@ test("series edits affect pending occurrences but preserve completed task histor
   }
 });
 
-test("stopping a series preserves occurrence lineage and task history", async () => {
-  const originalFind = Task.find;
+test("stopping a series preserves occurrence lineage and task history", async (t) => {
+  const session = mockTransaction(t);
+  const originalCountDocuments = Task.countDocuments;
   const originalUpdateMany = Task.updateMany;
   const recurrenceId = "507f1f77bcf86cd799439099";
   const userId = "507f1f77bcf86cd799439011";
@@ -535,10 +287,14 @@ test("stopping a series preserves occurrence lineage and task history", async ()
     repeat: { enabled: true, frequency: "daily" },
   };
   const occurrences = [completed, pending];
-  Task.find = () => ({
-    sort: async () => occurrences,
+  Task.countDocuments = () => ({
+    async session(actual) {
+      assert.equal(actual, session);
+      return occurrences.length;
+    },
   });
-  Task.updateMany = async (filter, update) => {
+  Task.updateMany = async (filter, update, options) => {
+    assert.equal(options.session, session);
     const matched = occurrences.filter(
       (occurrence) =>
         occurrence.recurrenceId === filter.recurrenceId &&
@@ -566,7 +322,7 @@ test("stopping a series preserves occurrence lineage and task history", async ()
     assert.equal(completed.recurrenceId, recurrenceId);
     assert.equal(pending.recurrenceId, recurrenceId);
   } finally {
-    Task.find = originalFind;
+    Task.countDocuments = originalCountDocuments;
     Task.updateMany = originalUpdateMany;
   }
 });

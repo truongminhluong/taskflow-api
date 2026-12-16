@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import { after, before, beforeEach, test } from "node:test";
 import jwt from "jsonwebtoken";
 import Task from "../src/models/task.model.js";
+import User from "../src/models/user.model.js";
 import app from "../src/app.js";
 
 const userA = "507f1f77bcf86cd799439011";
 const userB = "507f1f77bcf86cd799439012";
 const jwtSecret = "test-jwt-secret-that-is-long-enough-123";
 const originalFind = Task.find;
+const originalExists = User.exists;
 const originalFindOne = Task.findOne;
 const originalFindOneAndUpdate = Task.findOneAndUpdate;
 const originalCountDocuments = Task.countDocuments;
@@ -124,6 +126,7 @@ async function getTasks(query = {}, { userId = userA, authenticated = true } = {
 }
 
 before(async () => {
+  User.exists = async ({ _id }) => [userA, userB].includes(_id) ? { _id } : null;
   process.env.JWT_SECRET = jwtSecret;
   server = app.listen(0, "127.0.0.1");
   await new Promise((resolve, reject) => {
@@ -140,6 +143,7 @@ beforeEach(() => {
 });
 
 after(async () => {
+  User.exists = originalExists;
   Task.find = originalFind;
   Task.findOne = originalFindOne;
   Task.findOneAndUpdate = originalFindOneAndUpdate;

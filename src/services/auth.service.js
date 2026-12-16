@@ -3,6 +3,8 @@ import { createHash, randomBytes, randomInt } from "node:crypto";
 import jwt from "jsonwebtoken";
 import User from "../models/user.model.js";
 import { sendPasswordResetOtpEmail } from "../config/mail.js";
+import { diagnosticErrorCode, errorDiagnostics } from "../utils/error-diagnostics.js";
+import { publicHttpError } from "../utils/http-error.js";
 
 const OTP_LIFETIME_MS = 5 * 60 * 1000;
 const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
@@ -10,15 +12,12 @@ const RESET_TOKEN_LIFETIME_MS = 10 * 60 * 1000;
 const MAX_RESET_OTP_ATTEMPTS = 5;
 
 function createHttpError(message, statusCode) {
-  const error = new Error(message);
-  error.statusCode = statusCode;
-  return error;
+  return publicHttpError(statusCode, message);
 }
 
 function addOperationContext(error, operation) {
-  const contextualError =
-    error instanceof Error ? error : new Error("Authentication operation failed");
-
+  const contextualError = new Error("Authentication operation failed");
+  contextualError.code = diagnosticErrorCode(error?.code);
   contextualError.operation = operation;
   return contextualError;
 }
@@ -27,7 +26,7 @@ function hashResetValue(value) {
   return createHash("sha256").update(value).digest("hex");
 }
 
-function createToken(userId) {
+function createToken(userId, sessionVersion) {
   const secret = process.env.JWT_SECRET;
 
   if (!secret || secret.length < 32) {
@@ -35,7 +34,7 @@ function createToken(userId) {
   }
 
   return jwt.sign(
-    { userId: userId.toString() },
+    { userId: userId.toString(), sessionVersion },
     secret,
     {
       algorithm: "HS256",
@@ -87,7 +86,7 @@ export async function register({ name, email, password }) {
 export async function login({ email, password }) {
   const user = await User.findOne({
     email: email.trim().toLowerCase(),
-  }).select("+password");
+  }).select("+password +sessionVersion");
 
   if (!user || !(await bcrypt.compare(password, user.password))) {
     throw createHttpError(
@@ -97,7 +96,7 @@ export async function login({ email, password }) {
   }
 
   return {
-    token: createToken(user._id),
+    token: createToken(user._id, user.sessionVersion ?? 0),
     user: toPublicUser(user),
   };
 }
@@ -201,15 +200,13 @@ export async function forgotPassword(email) {
     } catch (cleanupError) {
       console.error("Forgot-password OTP cleanup failed", {
         operation: "forgot-password.cleanup-token",
-        errorName: cleanupError?.name,
-        errorCode: cleanupError?.code,
+        ...errorDiagnostics(cleanupError),
       });
     }
 
     console.error("Forgot-password email delivery failed", {
       operation: "forgot-password.send-email",
-      errorName: mailError?.name,
-      errorCode: mailError?.code,
+      ...errorDiagnostics(mailError),
     });
   }
 }
@@ -281,6 +278,7 @@ export async function resetPassword(email, resetToken, newPassword) {
       },
       {
         $set: { password: hashedPassword },
+        $inc: { sessionVersion: 1 },
         $unset: {
           resetOtpHash: 1,
           resetOtpExpires: 1,

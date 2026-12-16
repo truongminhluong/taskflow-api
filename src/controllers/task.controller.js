@@ -95,6 +95,9 @@ const updateTask = asyncHandler(async (req, res) => {
   res.status(200).json({
     message: "Cập nhật công việc thành công.",
     data: task,
+    ...(task.$locals?.removedOccurrenceId && {
+      removedOccurrenceId: task.$locals.removedOccurrenceId,
+    }),
   });
 });
 

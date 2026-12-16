@@ -2,6 +2,12 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import TaskAsset from "../models/task-asset.model.js";
 import {
+  diagnosticErrorCode,
+  diagnosticErrorName,
+  diagnosticHttpStatus,
+} from "../utils/error-diagnostics.js";
+import { publicHttpError } from "../utils/http-error.js";
+import {
   isCloudinaryConfigured,
   uploadImageBuffer,
 } from "../config/cloudinary.js";
@@ -54,29 +60,15 @@ function attachmentName(originalName) {
 }
 
 function uploadError(statusCode, message, cause) {
-  const error = new Error(message);
-  error.statusCode = statusCode;
+  const error = publicHttpError(statusCode, message);
   error.operation = "cloudinary-upload";
   if (cause) {
-    error.cause = cause;
-    error.upstreamErrorMessage =
-      typeof cause.message === "string" ? cause.message : undefined;
     error.upstreamErrorStatusCode =
-      Number.isInteger(cause.statusCode) ? cause.statusCode :
-      Number.isInteger(cause.http_code) ? cause.http_code :
-      Number.isInteger(cause.status) ? cause.status : undefined;
-    error.upstreamErrorName =
-      typeof cause.name === "string" &&
-      /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(cause.name)
-        ? cause.name
-        : undefined;
-    error.upstreamErrorCode =
-      typeof cause.code === "number"
-        ? cause.code
-        : typeof cause.code === "string" &&
-            /^[A-Za-z0-9_.-]{1,64}$/.test(cause.code)
-          ? cause.code
-          : undefined;
+      diagnosticHttpStatus(cause.statusCode) ??
+      diagnosticHttpStatus(cause.http_code) ??
+      diagnosticHttpStatus(cause.status);
+    error.upstreamErrorName = diagnosticErrorName(cause.name);
+    error.upstreamErrorCode = diagnosticErrorCode(cause.code);
   }
   return error;
 }

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import jwt from "jsonwebtoken";
 import app from "../src/app.js";
+import User from "../src/models/user.model.js";
 import {
   detectImageMimeType,
   uploadTaskAttachment,
@@ -157,8 +158,9 @@ test("preserves sanitized Cloudinary error context for the error middleware", as
       assert.equal(error.upstreamErrorName, "CloudinaryError");
       assert.equal(error.upstreamErrorCode, "AUTH_FAILED");
       assert.equal(error.upstreamErrorStatusCode, 401);
-      assert.equal(error.upstreamErrorMessage, upstreamError.message);
-      assert.equal(error.cause, upstreamError);
+      assert.equal(error.upstreamErrorMessage, undefined);
+      assert.equal(error.cause, undefined);
+      assert.ok(!JSON.stringify(error).includes("token=private"));
       return true;
     }
   );
@@ -279,6 +281,7 @@ test("Task update validation accepts persisted publicId metadata", () => {
 });
 
 test("task attachment upload route requires JWT and rejects unsupported MIME types", async (t) => {
+  t.mock.method(User, "exists", async ({ _id }) => _id === userId ? { _id } : null);
   const previousJwtSecret = process.env.JWT_SECRET;
   const testSecret = "task-attachment-test-secret-long-enough-123";
   process.env.JWT_SECRET = testSecret;

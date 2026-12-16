@@ -616,25 +616,25 @@ test("SMTP and cleanup failures are logged safely without changing the public re
 test("MongoDB lookup and write errors are surfaced with operation context", async () => {
   const original = User.findOne;
   User.findOne = () => {
-    throw Object.assign(new Error("database failure"), { code: "DB_TEST" });
+    throw Object.assign(new Error("database failure"), { code: "ECONNRESET" });
   };
   await assert.rejects(
     authService.forgotPassword("tester@example.test"),
     (error) =>
       error.operation === "forgot-password.lookup-user" &&
-      error.code === "DB_TEST"
+      error.code === "ECONNRESET"
   );
   User.findOne = original;
 
   state.userExists = true;
   User.updateOne = async () => {
-    throw Object.assign(new Error("database failure"), { code: "DB_WRITE_TEST" });
+    throw Object.assign(new Error("database failure"), { code: 121 });
   };
   await assert.rejects(
     authService.forgotPassword("tester@example.test"),
     (error) =>
       error.operation === "forgot-password.save-otp" &&
-      error.code === "DB_WRITE_TEST"
+      error.code === 121
   );
 });
 

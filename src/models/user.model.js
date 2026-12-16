@@ -20,6 +20,11 @@ const userSchema = new mongoose.Schema(
       required: true,
       select: false,
     },
+    sessionVersion: {
+      type: Number,
+      default: 0,
+      select: false,
+    },
     resetOtpHash: {
       type: String,
       default: null,

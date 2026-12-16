@@ -1,4 +1,5 @@
 import multer from "multer";
+import { publicErrorMessage, publicHttpError } from "../utils/http-error.js";
 
 const allowedMimeTypes = new Set(["image/jpeg", "image/png", "image/webp"]);
 
@@ -12,9 +13,7 @@ export const taskAttachmentUpload = multer({
   },
   fileFilter(req, file, callback) {
     if (!allowedMimeTypes.has(file.mimetype)) {
-      const error = new Error("Chỉ chấp nhận ảnh JPEG, PNG hoặc WebP.");
-      error.statusCode = 400;
-      callback(error);
+      callback(publicHttpError(400, "Chỉ chấp nhận ảnh JPEG, PNG hoặc WebP."));
       return;
     }
     callback(null, true);
@@ -40,8 +39,9 @@ export function taskAttachmentUploadError(err, req, res, next) {
           : "Yêu cầu tải ảnh không hợp lệ.",
     });
   }
-  if (err.statusCode === 400 && err.message) {
-    return res.status(400).json({ message: err.message });
+  const publicMessage = publicErrorMessage(err);
+  if (err.statusCode === 400 && publicMessage) {
+    return res.status(400).json({ message: publicMessage });
   }
   return next(err);
 }

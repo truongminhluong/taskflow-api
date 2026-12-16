@@ -201,7 +201,35 @@ export const validateUpdateTask = (req, res, next) => {
     });
   }
 
-  return validateTaskFields(req, res, next);
+  const { ifRecurrenceRevision, seriesRepeat, ...taskFields } = req.body;
+  if (
+    keys.includes("ifRecurrenceRevision") &&
+    (!Number.isSafeInteger(ifRecurrenceRevision) || ifRecurrenceRevision < 0)
+  ) {
+    return res.status(400).json({ message: "Phiên bản công việc lặp không hợp lệ." });
+  }
+  if (keys.includes("seriesRepeat")) {
+    const result = validateRepeatConfig(seriesRepeat);
+    if (!result.valid || !result.value) {
+      return res.status(400).json({
+        message: result.message || "Vui lòng cung cấp quy tắc lặp hợp lệ.",
+      });
+    }
+    if ("repeat" in taskFields || taskFields.isCompleted === true) {
+      return res.status(400).json({
+        message: "Không thể kết hợp seriesRepeat với repeat hoặc thao tác hoàn thành.",
+      });
+    }
+  } else if (Object.keys(taskFields).length === 0) {
+    return res.status(400).json({ message: "Vui lòng cung cấp ít nhất một trường cần cập nhật." });
+  }
+
+  req.body = taskFields;
+  return validateTaskFields(req, res, () => {
+    if (keys.includes("seriesRepeat")) req.body.seriesRepeat = seriesRepeat;
+    if (keys.includes("ifRecurrenceRevision")) req.body.ifRecurrenceRevision = ifRecurrenceRevision;
+    next();
+  });
 };
 
 // Kiểm tra tính hợp lệ của các trường dữ liệu

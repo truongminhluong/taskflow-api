@@ -13,6 +13,11 @@ import { forgotPasswordRateLimit } from "../middlewares/forgot-password-rate-lim
 
 const router = Router();
 
+router.use((_req, res, next) => {
+  res.set("Cache-Control", "no-store");
+  next();
+});
+
 router.post("/register", register);
 router.post("/login", login);
 router.post("/forgot-password", forgotPasswordRateLimit, forgotPassword);

@@ -1,11 +1,8 @@
 import mongoose from "mongoose";
 import TaskAsset from "../models/task-asset.model.js";
+import { publicHttpError } from "../utils/http-error.js";
 
-const assetError = (message, statusCode = 400) => {
-  const error = new Error(message);
-  error.statusCode = statusCode;
-  return error;
-};
+const assetError = (message, statusCode = 400) => publicHttpError(statusCode, message);
 
 function attachmentKey(attachment) {
   return JSON.stringify([

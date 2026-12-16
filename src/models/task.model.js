@@ -167,6 +167,16 @@ const taskSchema = new mongoose.Schema(
       default: null,
     },
 
+    recurrenceRevision: {
+      type: Number,
+      default: 0,
+    },
+
+    generatedFromTaskId: mongoose.Schema.Types.ObjectId,
+    lastCompletionRevision: Number,
+    lastUndoRevision: Number,
+    lastRemovedOccurrenceId: mongoose.Schema.Types.ObjectId,
+
     repeat: {
       enabled: {
         type: Boolean,
@@ -222,6 +232,11 @@ const taskSchema = new mongoose.Schema(
     versionKey: false,
     toJSON: {
       transform(_doc, ret) {
+        delete ret.generatedFromTaskId;
+        delete ret.lastCompletionRevision;
+        delete ret.lastUndoRevision;
+        delete ret.lastRemovedOccurrenceId;
+        if (!ret.recurrenceId) delete ret.recurrenceRevision;
         if (!ret.dueDateType) {
           ret.dueDateType = ret.dueDate == null ? "none" : "dateTime";
         }
@@ -269,14 +284,13 @@ taskSchema.index(
   }
 );
 
-taskSchema.pre("validate", function (next) {
+taskSchema.pre("validate", function () {
   if (this.reminderMinutesBefore != null && this.reminderMonthsBefore != null) {
     this.invalidate(
       "reminderMonthsBefore",
       "Chỉ được chọn một kiểu thời gian nhắc.",
     );
   }
-  next();
 });
 
 const Task = mongoose.model("Task", taskSchema);

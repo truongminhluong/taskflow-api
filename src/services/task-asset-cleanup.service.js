@@ -1,5 +1,6 @@
 import TaskAsset from "../models/task-asset.model.js";
 import { destroyImage, isCloudinaryConfigured } from "../config/cloudinary.js";
+import { errorDiagnostics } from "../utils/error-diagnostics.js";
 
 const retentionMs = 24 * 60 * 60 * 1000;
 const leaseMs = 5 * 60 * 1000;
@@ -7,10 +8,7 @@ const retryBaseMs = 60 * 1000;
 const retryMaxMs = 24 * 60 * 60 * 1000;
 
 function safeCleanupLog(error) {
-  console.error("Task attachment cleanup failed", {
-    errorName: error?.name,
-    errorCode: error?.code,
-  });
+  console.error("Task attachment cleanup failed", errorDiagnostics(error));
 }
 
 export async function runTaskAssetCleanup({

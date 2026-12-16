@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { publicHttpError as taskError } from "../utils/http-error.js";
 import Task from "../models/task.model.js";
 import {
   getTaskAssetPublicIds,
@@ -400,6 +401,10 @@ const getTaskOverview = async (userId, { date, timeZone }) => {
     dueDateType: 1,
     dueDateDate: 1,
     timeZoneId: 1,
+    recurrenceId: 1,
+    occurrenceIndex: 1,
+    recurrenceRevision: 1,
+    repeat: 1,
   };
 
   const [todayTasks, upcomingTasks] = await Promise.all([
@@ -464,13 +469,67 @@ const createTask = async (data) => {
   return Task.create(taskData);
 };
 
-// Cập nhật công việc của user
-const updateTask = async (id, userId, data, session = null) => {
-  if ("attachments" in data && !session) {
-    return withAssetTransaction((transactionSession) =>
-      updateTask(id, userId, data, transactionSession)
+const recurrenceConflict = () => taskError(409, "Công việc lặp đã thay đổi. Vui lòng tải lại rồi thử lại.");
+
+const withRemovedOccurrence = (task, removedOccurrenceId) => {
+  if (removedOccurrenceId) task.$locals.removedOccurrenceId = removedOccurrenceId.toString();
+  return task;
+};
+
+async function removeUndoSuccessor(task, userId, session) {
+  const index = task.occurrenceIndex || 1;
+  const later = await Task.find({
+    userId,
+    recurrenceId: task.recurrenceId,
+    $or: [
+      { occurrenceIndex: { $gt: index } },
+      { occurrenceIndex: null, _id: { $ne: task._id } },
+    ],
+  })
+    .sort({ occurrenceIndex: 1 })
+    .limit(2)
+    .session(session)
+    .lean();
+  if (later.length === 0) return null;
+
+  const [next] = later;
+  if (
+    later.length !== 1 ||
+    next.occurrenceIndex !== index + 1 ||
+    !(next.generatedFromTaskId instanceof mongoose.Types.ObjectId) ||
+    !next.generatedFromTaskId.equals(task._id) ||
+    next.recurrenceRevision !== 0 ||
+    next.isCompleted !== false ||
+    next.completedAt ||
+    next.recurrenceAdvancedAt ||
+    next.recurrenceStoppedAt
+  ) {
+    throw taskError(
+      409,
+      "Không thể hoàn tác: lần lặp tiếp theo đã thay đổi hoặc chưa thể xác nhận xóa an toàn."
     );
   }
+
+  if (getTaskAssetPublicIds(next.attachments).length > 0) {
+    await syncTaskAssetReferences({
+      ownerId: userId,
+      previousAttachments: next.attachments,
+      nextAttachments: [],
+      session,
+    });
+  }
+  await Task.deleteOne({ _id: next._id, userId }, { session });
+  return next._id;
+}
+
+// Cập nhật công việc của user
+const updateTask = async (id, userId, request, session = null) => {
+  const { seriesRepeat, ifRecurrenceRevision, ...data } = request;
+  const updateInTransaction = () =>
+    withAssetTransaction((transactionSession) =>
+      updateTask(id, userId, request, transactionSession)
+    );
+  if ("attachments" in data && !session) return updateInTransaction();
 
   const filter = { _id: id, userId };
   let currentTaskQuery = Task.findOne(filter);
@@ -478,22 +537,54 @@ const updateTask = async (id, userId, data, session = null) => {
   const currentTask = await currentTaskQuery;
   if (!currentTask) return null;
 
+  const completing = data.isCompleted === true;
+  const recurring = currentTask.recurrenceId != null;
+  if (!session && (recurring || (completing && data.repeat?.enabled))) {
+    return updateInTransaction();
+  }
+
+  const revision = currentTask.recurrenceRevision ?? 0;
+  const completionOnly =
+    completing && Object.keys(data).length === 1 && seriesRepeat === undefined;
+  const undoOnly = data.isCompleted === false && Object.keys(data).length === 1 && seriesRepeat === undefined;
+  if (recurring && undoOnly && !currentTask.isCompleted) {
+    const isUndoRetry = currentTask.lastUndoRevision === revision - 1 &&
+      (ifRecurrenceRevision === undefined || ifRecurrenceRevision === currentTask.lastUndoRevision);
+    if (isUndoRetry) return withRemovedOccurrence(currentTask, currentTask.lastRemovedOccurrenceId);
+    if (ifRecurrenceRevision === undefined || ifRecurrenceRevision === revision) return currentTask;
+  }
+
+  if (ifRecurrenceRevision !== undefined && ifRecurrenceRevision !== revision) {
+    if (completionOnly && currentTask.isCompleted && currentTask.lastCompletionRevision === ifRecurrenceRevision) {
+      return currentTask;
+    }
+    throw recurrenceConflict();
+  }
+
+  if (seriesRepeat !== undefined && !recurring) {
+    throw taskError(400, "Chỉ có thể cập nhật quy tắc chuỗi cho công việc lặp.");
+  }
+  if (seriesRepeat !== undefined && (currentTask.isCompleted || completing)) {
+    throw recurrenceConflict();
+  }
+
   if (data.repeat && currentTask.recurrenceId) {
-    const error = new Error(
-      "Hãy cập nhật repeat qua API recurring-series."
-    );
-    error.statusCode = 400;
-    throw error;
+    throw taskError(400, "Hãy cập nhật repeat qua API recurring-series.");
   }
 
   const currentDueDateType =
     currentTask.dueDateType ?? (currentTask.dueDate == null ? "none" : "dateTime");
   const effectiveDueDateType = data.dueDateType ?? currentDueDateType;
 
+  if (
+    seriesRepeat?.enabled &&
+    (effectiveDueDateType !== "dateTime" || !(data.dueDate ?? currentTask.dueDate))
+  ) {
+    throw taskError(400, "Công việc lặp phải có ngày và giờ hợp lệ.");
+  }
+
   if (data.repeat?.enabled && effectiveDueDateType !== "dateTime") {
-    const error = new Error("Task lặp chỉ hỗ trợ dueDateType dateTime.");
-    error.statusCode = 400;
-    throw error;
+    throw taskError(400, "Task lặp chỉ hỗ trợ dueDateType dateTime.");
   }
 
   if (
@@ -501,11 +592,7 @@ const updateTask = async (id, userId, data, session = null) => {
     "dueDateType" in data &&
     data.dueDateType !== "dateTime"
   ) {
-    const error = new Error(
-      "Không thể chuyển task đang lặp sang date hoặc none trong phase này."
-    );
-    error.statusCode = 400;
-    throw error;
+    throw taskError(400, "Không thể chuyển task đang lặp sang date hoặc none trong phase này.");
   }
 
   if (
@@ -517,24 +604,56 @@ const updateTask = async (id, userId, data, session = null) => {
       data.repeat.timeZone
     ) > data.repeat.endDate
   ) {
-    const error = new Error("dueDate không được nằm sau repeat.endDate.");
-    error.statusCode = 400;
-    throw error;
+    throw taskError(400, "dueDate không được nằm sau repeat.endDate.");
   }
 
-  if (data.isCompleted === true && !currentTask.isCompleted) {
-    return completeTask(id, userId);
+  if (completionOnly && currentTask.isCompleted) {
+    if (currentTask.recurrenceId) {
+      return createFollowingOccurrence(currentTask, userId, session);
+    }
+    return currentTask;
   }
 
   if (
-    data.isCompleted === true &&
-    currentTask.isCompleted &&
-    Object.keys(data).length === 1
+    (completing || recurring) &&
+    ("reminderMinutesBefore" in data || "reminderMonthsBefore" in data)
   ) {
-    return completeTask(id, userId);
+    const minutesBefore = "reminderMinutesBefore" in data
+      ? data.reminderMinutesBefore
+      : currentTask.reminderMinutesBefore;
+    const monthsBefore = "reminderMonthsBefore" in data
+      ? data.reminderMonthsBefore
+      : currentTask.reminderMonthsBefore;
+    if (minutesBefore != null && monthsBefore != null) {
+      throw taskError(400, "Chỉ được chọn một kiểu thời gian nhắc.");
+    }
+  }
+
+  if (
+    recurring &&
+    !currentTask.isCompleted &&
+    seriesRepeat === undefined &&
+    "dueDate" in data &&
+    data.dueDate &&
+    currentTask.repeat?.enabled &&
+    currentTask.repeat.endType === "onDate" &&
+    formatLocalDate(new Date(data.dueDate), currentTask.repeat.timeZone) > currentTask.repeat.endDate
+  ) {
+    throw taskError(400, "dueDate không được nằm sau repeat.endDate.");
   }
 
   const updateData = { ...data };
+  let removedOccurrenceId;
+  if (recurring && currentTask.isCompleted && data.isCompleted === false) {
+    removedOccurrenceId = await removeUndoSuccessor(currentTask, userId, session);
+    updateData.recurrenceAdvancedAt = null;
+    updateData.lastUndoRevision = revision;
+    updateData.lastRemovedOccurrenceId = removedOccurrenceId;
+  }
+  if (recurring && completing && !currentTask.isCompleted) {
+    updateData.lastCompletionRevision = revision;
+  }
+
   if (updateData.isCompleted === true && !currentTask.isCompleted) {
     updateData.completedAt = new Date();
   } else if (updateData.isCompleted === false) {
@@ -549,9 +668,7 @@ const updateTask = async (id, userId, data, session = null) => {
       updateData.occurrenceIndex = null;
     } else if (!currentTask.recurrenceId) {
       if (!currentTask.dueDate && !updateData.dueDate) {
-        const error = new Error("Task lặp phải có dueDate.");
-        error.statusCode = 400;
-        throw error;
+        throw taskError(400, "Task lặp phải có dueDate.");
       }
       updateData.recurrenceId = new mongoose.Types.ObjectId();
       updateData.occurrenceIndex = 1;
@@ -575,17 +692,36 @@ const updateTask = async (id, userId, data, session = null) => {
     });
   }
 
-  return Task.findOneAndUpdate(filter, updateData, {
+  if (recurring && (
+    seriesRepeat === undefined ||
+    (!seriesRepeat.enabled && !currentTask.repeat?.enabled)
+  )) {
+    updateData.$inc = { recurrenceRevision: 1 };
+  }
+  // Guard the non-transactional path if the task just joined a series.
+  const updateFilter = session ? filter : { ...filter, recurrenceId: null };
+  if (completing && !session) updateFilter.isCompleted = currentTask.isCompleted;
+  const savedTask = await Task.findOneAndUpdate(updateFilter, updateData, {
     returnDocument: "after",
     runValidators: true,
     ...(session ? { session } : {}),
   });
+
+  if (!savedTask && !session) return updateInTransaction();
+  if (savedTask && seriesRepeat !== undefined) {
+    const updated = await updateRecurringSeries(
+      savedTask.recurrenceId, userId, seriesRepeat, session, savedTask.occurrenceIndex || 1
+    );
+    return updated.occurrences.find((occurrence) => occurrence._id.equals(savedTask._id));
+  }
+  if (removedOccurrenceId) return withRemovedOccurrence(savedTask, removedOccurrenceId);
+  if (completing && savedTask?.recurrenceId) {
+    return createFollowingOccurrence(savedTask, userId, session);
+  }
+  return savedTask;
 };
 
-const createFollowingOccurrence = async (sourceTask, userId) => {
-  sourceTask = await Task.findOne({ _id: sourceTask._id, userId });
-  if (!sourceTask) return;
-
+const createFollowingOccurrence = async (sourceTask, userId, session) => {
   const repeat = sourceTask.repeat?.toObject
     ? sourceTask.repeat.toObject()
     : { ...sourceTask.repeat };
@@ -595,7 +731,7 @@ const createFollowingOccurrence = async (sourceTask, userId) => {
     sourceTask.recurrenceAdvancedAt ||
     sourceTask.recurrenceStoppedAt
   ) {
-    return;
+    return sourceTask;
   }
 
   if (
@@ -605,7 +741,9 @@ const createFollowingOccurrence = async (sourceTask, userId) => {
     const firstOccurrence = await Task.findOne({
       recurrenceId: sourceTask.recurrenceId,
       userId,
-    }).sort({ occurrenceIndex: 1 });
+    })
+      .sort({ occurrenceIndex: 1 })
+      .session(session);
     const anchorSource = firstOccurrence?.dueDate || sourceTask.dueDate;
     if (anchorSource) {
       repeat.anchorDate = formatLocalDate(anchorSource, repeat.timeZone);
@@ -613,22 +751,20 @@ const createFollowingOccurrence = async (sourceTask, userId) => {
     }
   }
 
-  const markAdvanced = async () => {
-    const recurrenceAdvancedAt = new Date();
-    await Task.updateOne(
-      { _id: sourceTask._id, userId, recurrenceAdvancedAt: null },
-      { $set: { recurrenceAdvancedAt } }
-    );
-    sourceTask.recurrenceAdvancedAt = recurrenceAdvancedAt;
-  };
+  // Claim advancement on the source before touching the successor or assets.
+  // A concurrent transaction then retries against the committed source state.
+  const advancedTask = await Task.findOneAndUpdate(
+    { _id: sourceTask._id, userId },
+    { $set: { recurrenceAdvancedAt: new Date() } },
+    { returnDocument: "after", session }
+  );
 
   const occurrenceIndex = sourceTask.occurrenceIndex || 1;
   if (
     repeat.endType === "afterOccurrences" &&
     occurrenceIndex >= repeat.maxOccurrences
   ) {
-    await markAdvanced();
-    return;
+    return advancedTask;
   }
 
   const nextDueDate = calculateNextDueDate(sourceTask.dueDate, repeat);
@@ -637,9 +773,16 @@ const createFollowingOccurrence = async (sourceTask, userId) => {
     (repeat.endType === "onDate" &&
       formatLocalDate(nextDueDate, repeat.timeZone) > repeat.endDate)
   ) {
-    await markAdvanced();
-    return;
+    return advancedTask;
   }
+
+  // Older completions could leave a successor without marking the source.
+  const existing = await Task.exists({
+    userId,
+    recurrenceId: sourceTask.recurrenceId,
+    occurrenceIndex: occurrenceIndex + 1,
+  }).session(session);
+  if (existing) return advancedTask;
 
   const occurrenceData = {
     userId,
@@ -655,93 +798,31 @@ const createFollowingOccurrence = async (sourceTask, userId) => {
     repeat,
     recurrenceId: sourceTask.recurrenceId,
     occurrenceIndex: occurrenceIndex + 1,
+    generatedFromTaskId: sourceTask._id,
     isCompleted: false,
     completedAt: null,
   };
 
   try {
-    if (getTaskAssetPublicIds(sourceTask.attachments).length > 0) {
-      await withAssetTransaction(async (session) => {
-        const sourceQuery = Task.findOne({ _id: sourceTask._id, userId });
-        const currentSource = await sourceQuery.session(session);
-        if (!currentSource) return;
-
-        const attachments = currentSource.attachments || [];
-        await syncTaskAssetReferences({
-          ownerId: userId,
-          previousAttachments: attachments.filter(
-            (attachment) => !attachment.publicId
-          ),
-          nextAttachments: attachments,
-          session,
-        });
-
-        const occurrence = new Task({ ...occurrenceData, attachments });
-        await occurrence.save({ session });
+    const attachments = sourceTask.attachments || [];
+    if (getTaskAssetPublicIds(attachments).length > 0) {
+      await syncTaskAssetReferences({
+        ownerId: userId,
+        previousAttachments: attachments.filter((attachment) => !attachment.publicId),
+        nextAttachments: attachments,
+        session,
       });
-    } else {
-      await Task.create(occurrenceData);
     }
+    await new Task(occurrenceData).save({ session });
   } catch (error) {
-    if (error.code === 11000) {
-      const existing = await Task.findOne({
-        recurrenceId: sourceTask.recurrenceId,
-        occurrenceIndex: occurrenceIndex + 1,
-        userId,
-      });
-      if (existing) {
-        await markAdvanced();
-        return;
-      }
-    }
     error.operation = "create-next-recurring-occurrence";
     throw error;
   }
-  await markAdvanced();
-
-  const currentSource = await Task.findOne({ _id: sourceTask._id, userId });
-  if (
-    !currentSource?.repeat?.enabled ||
-    currentSource.recurrenceStoppedAt
-  ) {
-    await Task.updateOne(
-      {
-        recurrenceId: sourceTask.recurrenceId,
-        occurrenceIndex: occurrenceIndex + 1,
-        userId,
-        isCompleted: false,
-      },
-      { $set: { "repeat.enabled": false } }
-    );
-  }
+  return advancedTask;
 };
 
-const completeTask = async (id, userId) => {
-  const filter = { _id: id, userId };
-  const completedTask = await Task.findOneAndUpdate(
-    { ...filter, isCompleted: false },
-    { isCompleted: true, completedAt: new Date() },
-    { returnDocument: "after", runValidators: true }
-  );
-
-  if (!completedTask) {
-    const existing = await Task.findOne(filter);
-    if (!existing) return null;
-
-    if (!existing.isCompleted) {
-      const conflict = new Error("Công việc đã được cập nhật đồng thời.");
-      conflict.statusCode = 409;
-      throw conflict;
-    }
-
-    await createFollowingOccurrence(existing, userId);
-    return existing;
-  }
-
-  await createFollowingOccurrence(completedTask, userId);
-
-  return completedTask;
-};
+const completeTask = (id, userId) =>
+  updateTask(id, userId, { isCompleted: true });
 
 const getRecurringSeries = async (userId) => {
   const occurrences = await Task.find({
@@ -775,13 +856,13 @@ const getRecurringSeries = async (userId) => {
   });
 };
 
-const getRecurringSeriesById = async (id, userId) => {
+const getRecurringSeriesById = async (id, userId, session = null) => {
   if (!mongoose.isValidObjectId(id)) return null;
 
-  const occurrences = await Task.find({
-    recurrenceId: id,
-    userId,
-  }).sort({ occurrenceIndex: 1, dueDate: 1, _id: 1 });
+  const query = Task.find({ recurrenceId: id, userId })
+    .sort({ occurrenceIndex: 1, dueDate: 1, _id: 1 });
+  if (session) query.session(session);
+  const occurrences = await query;
 
   if (occurrences.length === 0) return null;
 
@@ -798,20 +879,23 @@ const getRecurringSeriesById = async (id, userId) => {
   };
 };
 
-const updateRecurringSeries = async (id, userId, repeat) => {
+const updateRecurringSeries = async (id, userId, repeat, session = null, fromIndex = 1) => {
   if (!mongoose.isValidObjectId(id)) return null;
+  if (!session) {
+    return withAssetTransaction((activeSession) =>
+      updateRecurringSeries(id, userId, repeat, activeSession, fromIndex)
+    );
+  }
 
   const result = validateRepeatConfig(repeat);
-  if (!result.valid) {
-    const error = new Error(result.message);
-    error.statusCode = 400;
-    throw error;
+  if (!result.valid || !result.value) {
+    throw taskError(400, result.message || "Vui lòng cung cấp quy tắc lặp hợp lệ.");
   }
 
   const occurrences = await Task.find({
     recurrenceId: id,
     userId,
-  }).sort({ occurrenceIndex: 1 });
+  }).session(session).sort({ occurrenceIndex: 1 });
   if (occurrences.length === 0) return null;
 
   const first = occurrences[0];
@@ -828,12 +912,11 @@ const updateRecurringSeries = async (id, userId, repeat) => {
   }
 
   if (result.value.enabled) {
-    if (!occurrences.some((occurrence) => !occurrence.isCompleted)) {
-      const error = new Error(
-        "Chuỗi không còn occurrence chưa hoàn thành; hãy tạo một chuỗi mới."
-      );
-      error.statusCode = 409;
-      throw error;
+    const pending = occurrences.filter((occurrence) =>
+      !occurrence.isCompleted && (occurrence.occurrenceIndex || 1) >= fromIndex
+    );
+    if (pending.length === 0) {
+      throw taskError(409, "Chuỗi không còn occurrence chưa hoàn thành; hãy tạo một chuỗi mới.");
     }
 
     const highestOccurrence = Math.max(
@@ -843,103 +926,65 @@ const updateRecurringSeries = async (id, userId, repeat) => {
       result.value.endType === "afterOccurrences" &&
       result.value.maxOccurrences < highestOccurrence
     ) {
-      const error = new Error(
-        "maxOccurrences không thể nhỏ hơn occurrence đã được tạo."
-      );
-      error.statusCode = 400;
-      throw error;
+      throw taskError(400, "maxOccurrences không thể nhỏ hơn occurrence đã được tạo.");
     }
 
     if (result.value.endType === "onDate") {
-      const pendingAfterEndDate = occurrences.some(
+      const pendingAfterEndDate = pending.some(
         (occurrence) =>
-          !occurrence.isCompleted &&
           occurrence.dueDate &&
           formatLocalDate(occurrence.dueDate, result.value.timeZone) >
             result.value.endDate
       );
       if (pendingAfterEndDate) {
-        const error = new Error(
-          "endDate không thể sớm hơn dueDate của occurrence chưa hoàn thành."
-        );
-        error.statusCode = 400;
-        throw error;
+        throw taskError(400, "endDate không thể sớm hơn dueDate của occurrence chưa hoàn thành.");
       }
     }
   }
 
   if (result.value.enabled) {
-    const updated = await Task.updateMany(
+    await Task.updateMany(
       {
         recurrenceId: id,
         userId,
         isCompleted: false,
+        ...(fromIndex > 1 ? { occurrenceIndex: { $gte: fromIndex } } : {}),
       },
-      { $set: { repeat: result.value } }
+      {
+        $set: { repeat: result.value, recurrenceStoppedAt: null },
+        $inc: { recurrenceRevision: 1 },
+      },
+      { session }
     );
-    if (updated.matchedCount === 0) {
-      const error = new Error(
-        "Chuỗi đã thay đổi đồng thời; hãy tải lại rồi thử lại."
-      );
-      error.statusCode = 409;
-      throw error;
-    }
   } else {
-    await Task.updateMany(
-      {
-        recurrenceId: id,
-        userId,
-        isCompleted: false,
-      },
-      { $set: { "repeat.enabled": false } }
-    );
-    await Task.updateMany(
-      {
-        recurrenceId: id,
-        userId,
-        isCompleted: true,
-      },
-        { $set: { recurrenceStoppedAt: new Date() } }
-    );
+    await stopRecurringSeries(id, userId, session);
   }
-  return getRecurringSeriesById(id, userId);
+  return getRecurringSeriesById(id, userId, session);
 };
+
+async function stopRecurringSeries(id, userId, session) {
+  const filter = { recurrenceId: id, userId };
+  await Task.updateMany(
+    { ...filter, isCompleted: false, "repeat.enabled": true },
+    { $set: { "repeat.enabled": false }, $inc: { recurrenceRevision: 1 } },
+    { session }
+  );
+  await Task.updateMany(
+    { ...filter, isCompleted: true, recurrenceStoppedAt: null },
+    { $set: { recurrenceStoppedAt: new Date() }, $inc: { recurrenceRevision: 1 } },
+    { session }
+  );
+}
 
 const deleteRecurringSeries = async (id, userId) => {
   if (!mongoose.isValidObjectId(id)) return null;
 
-  const occurrences = await Task.find({
-    recurrenceId: id,
-    userId,
-  }).sort({ occurrenceIndex: 1 });
-  if (occurrences.length === 0) return null;
-
-  await Task.updateMany(
-    {
-      recurrenceId: id,
-      userId,
-      isCompleted: false,
-    },
-    {
-      $set: { "repeat.enabled": false },
-    }
-  );
-  await Task.updateMany(
-    {
-      recurrenceId: id,
-      userId,
-      isCompleted: true,
-    },
-    {
-      $set: { recurrenceStoppedAt: new Date() },
-    }
-  );
-
-  return {
-    id,
-    stopped: true,
-    occurrenceCount: occurrences.length,
-  };
+  return withAssetTransaction(async (session) => {
+    const occurrenceCount = await Task.countDocuments({ recurrenceId: id, userId }).session(session);
+    if (occurrenceCount === 0) return null;
+    await stopRecurringSeries(id, userId, session);
+    return { id, stopped: true, occurrenceCount };
+  });
 };
 
 // Xóa công việc của user

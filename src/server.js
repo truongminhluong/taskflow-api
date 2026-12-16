@@ -30,11 +30,10 @@ const startServer = async () => {
     process.once("SIGINT", () => shutdown("SIGINT"));
     process.once("SIGTERM", () => shutdown("SIGTERM"));
   } catch (error) {
-    console.error("Không thể khởi động máy chủ:", error.message);
-
-    if (error.cause) {
-      console.error("Nguyên nhân:", error.cause.message);
-    }
+    console.error("Không thể khởi động máy chủ.", {
+      errorName: error.errorName,
+      errorCode: error.errorCode,
+    });
 
     process.exit(1);
   }

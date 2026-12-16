@@ -111,7 +111,7 @@ test("logs all upload stages with stable request ID and unchanged response metad
   assert.equal(captured.request.requestId, events[0].request_id);
 });
 
-test("Cloudinary errors are logged without replacing the original cause", async () => {
+test("Cloudinary diagnostics preserve the error type without retaining upstream credentials", async () => {
   const { logs } = await captureLogs(async () => {
     const { req, res } = beginFakeRequest();
     const upstreamError = new Error("sensitive upstream text must not be logged");
@@ -137,7 +137,9 @@ test("Cloudinary errors are logged without replacing the original cause", async 
       ),
       (error) => {
         assert.equal(error.statusCode, 502);
-        assert.equal(error.cause, upstreamError);
+        assert.equal(error.upstreamErrorName, "CloudinaryError");
+        assert.equal(error.cause, undefined);
+        assert.ok(!error.stack.includes(upstreamError.message));
         return true;
       }
     );

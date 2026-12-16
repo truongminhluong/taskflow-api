@@ -3,6 +3,7 @@ import authRoutes from "./routes/auth.routes.js";
 import taskRoutes from "./routes/task.routes.js";
 import uploadRoutes from "./routes/uploads.routes.js";
 import { authMiddleware } from "./middlewares/auth.middleware.js";
+import pushDeviceRoutes from "./routes/push-device.routes.js";
 import {
   notFoundHandler,
   errorHandler,
@@ -28,6 +29,12 @@ app.use("/api/auth", authRoutes);
 // Tất cả API task đều yêu cầu JWT hợp lệ.
 app.use("/api/tasks", authMiddleware, taskRoutes);
 app.use("/api/uploads", uploadRoutes);
+
+app.use(
+  "/api/push-devices",
+  authMiddleware,
+  pushDeviceRoutes,
+);
 
 // Giữ middleware lỗi ở cuối.
 app.use(notFoundHandler);
