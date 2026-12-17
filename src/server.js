@@ -3,12 +3,42 @@ import mongoose from "mongoose";
 import app from "./app.js";
 import connectDB from "./config/db.js";
 import { startTaskAssetCleanup } from "./services/task-asset-cleanup.service.js";
+import { runTaskReminders } from "./services/task-reminder.service.js";
+import ReminderDelivery from "./models/reminder-delivery.model.js";
 
 const PORT = process.env.PORT || 3000;
 
 const startServer = async () => {
   try {
     await connectDB();
+
+    await ReminderDelivery.init();
+
+let reminderRunning = false;
+
+const executeReminders = async () => {
+  if (reminderRunning) return;
+
+  reminderRunning = true;
+
+  try {
+    const result = await runTaskReminders();
+    console.log("REMINDER_RUN:", result);
+  } catch (error) {
+    console.error("REMINDER_RUN_FAILED:", {
+      name: error.name,
+      code: error.code,
+    });
+  } finally {
+    reminderRunning = false;
+  }
+};
+
+void executeReminders();
+
+const reminderTimer = setInterval(executeReminders, 15_000);
+reminderTimer.unref();
+
     const stopTaskAssetCleanup = startTaskAssetCleanup();
 
     const server = app.listen(PORT, "0.0.0.0", () => {
@@ -18,6 +48,8 @@ const startServer = async () => {
 
     const shutdown = (signal) => {
       console.log(`\nNhận tín hiệu ${signal}. Đang tắt máy chủ...`);
+
+      clearInterval(reminderTimer);
 
       server.close(async () => {
         stopTaskAssetCleanup();

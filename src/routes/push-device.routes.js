@@ -1,5 +1,6 @@
 import express from "express";
 import PushDevice from "../models/push-device.model.js";
+import { sendTaskPushToUser } from "../services/push-notification.service.js";
 
 const router = express.Router();
 
@@ -49,6 +50,29 @@ router.delete("/", validateFid, async (req, res) => {
 
   return res.status(200).json({
     message: "Đã gỡ thiết bị nhận thông báo.",
+  });
+});
+
+router.post("/test", async (req, res) => {
+  const taskId = req.body?.task_id;
+
+  if (
+    typeof taskId !== "string" ||
+    !/^[a-fA-F0-9]{24}$/.test(taskId)
+  ) {
+    return res.status(400).json({
+      message: "ID công việc không hợp lệ.",
+    });
+  }
+
+  const result = await sendTaskPushToUser({
+    userId: req.user.userId,
+    taskId,
+  });
+
+  return res.status(200).json({
+    message: "Đã xử lý yêu cầu gửi thông báo.",
+    data: result,
   });
 });
 
